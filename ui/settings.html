@@ -106,6 +106,22 @@
       border-color: var(--accent);
     }
 
+    select {
+      flex: 1;
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--text);
+      font: 12.5px/1.5 "Cascadia Mono", "Consolas", monospace;
+      padding: 7px 10px;
+    }
+
+    select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
     button {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -174,10 +190,40 @@
 
         <div class="k">最小化/还原编辑器:</div>
         <div class="hotkey" id="hk-min" tabindex="0" title="点这里，然后直接按你想用的组合键；Esc 取消"></div>
+
+        <div class="k">老板键:</div>
+        <div class="hotkey" id="hk-boss" tabindex="0" title="点这里，然后直接按你想用的组合键；Esc 取消"></div>
       </div>
       <div class="hint" id="hotkey-hint" style="margin-top: 8px;">
         点框后直接按组合键。至少一个修饰键（Ctrl / Shift / Alt / Win）。
-        按 <b>Backspace</b> 清空第二项 = 不注册快捷键（仍可用托盘菜单）。
+        按 <b>Backspace</b> 清空第二项 = 不注册快捷键；清空第三项（老板键）= 关闭该功能。
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div>
+      <div class="label" style="margin-bottom: 8px;">老板键</div>
+      <div class="grid">
+        <div class="k">目标应用:</div>
+        <div class="row">
+          <select id="boss-app">
+            <option value="">— 选择运行中的应用 —</option>
+          </select>
+          <button id="boss-refresh">刷新</button>
+        </div>
+
+        <div class="k">或手动输入:</div>
+        <div class="row">
+          <input type="text" id="boss-target" placeholder="例如 WeChat.exe" spellcheck="false" />
+        </div>
+      </div>
+      <div class="path-note" style="margin-top: 6px;">
+        只隐藏这一个应用的所有可见窗口（按 exe 名匹配，多实例/多窗口都会藏）；
+        它不在前台也会被藏。隐藏期间它新弹出的窗口会在 0.5 秒内一并藏起来。<br />
+        老板热键与目标应用都配置后才生效；留空任意一项 = 关闭该功能。
+        提权程序、独占全屏游戏可能藏不住；不会静音，也拦不住其他应用的系统通知。
+        UWP 应用共用 ApplicationFrameHost.exe，暂不支持按 exe 选择。
       </div>
     </div>
 
@@ -268,11 +314,12 @@
 
       const DEFAULT_HINT =
         '点框后直接按组合键。至少一个修饰键（Ctrl / Shift / Alt / Win）。' +
-        '按 Backspace 清空第二项 = 不注册快捷键（仍可用托盘菜单）。';
+        '按 Backspace 清空第二项 = 不注册快捷键；清空第三项（老板键）= 关闭该功能。';
 
       let saved = null;        // 服务端当前配置
       let draftRead = null;    // null = 没改过
       let draftMin = null;
+      let draftBoss = null;
       const hintEl = $('hotkey-hint');
 
       // ── 把 JS 的物理键位码翻成后端认的按键名 ──────────────────
@@ -367,9 +414,11 @@
 
       const readValue = () => (draftRead !== null ? draftRead : (saved ? saved.hotkey : ''));
       const minValue = () => (draftMin !== null ? draftMin : (saved ? saved.minimize_hotkey : ''));
+      const bossValue = () => (draftBoss !== null ? draftBoss : (saved ? saved.boss_hotkey : ''));
 
       createRecorder($('hk-read'), readValue, (v) => { draftRead = v; });
       createRecorder($('hk-min'), minValue, (v) => { draftMin = v; });
+      createRecorder($('hk-boss'), bossValue, (v) => { draftBoss = v; });
 
       function renderDir(info) {
         const input = $('dir');
@@ -394,13 +443,20 @@
         saved = info;
         draftRead = null;
         draftMin = null;
+        draftBoss = null;
         $('hk-read').textContent = info.hotkey || '未设置（点击后按键）';
         $('hk-min').textContent = info.minimize_hotkey || '未设置（点击后按键）';
+        $('hk-boss').textContent = info.boss_hotkey || '未启用（点击后按键）';
         $('hk-read').classList.toggle('empty', !info.hotkey);
         $('hk-min').classList.toggle('empty', !info.minimize_hotkey);
+        $('hk-boss').classList.toggle('empty', !info.boss_hotkey);
         $('toast').checked = !!info.show_startup_toast;
         $('popup').checked = !!info.popup_on_hotkey;
         $('autostart').checked = !!info.autostart;
+        if (document.activeElement !== $('boss-target')) {
+          $('boss-target').value = info.boss_target || '';
+        }
+        $('boss-app').value = '';
         renderDir(info);
       }
 
@@ -440,6 +496,8 @@
           const info = await invoke('apply_settings', {
             hotkey: readValue(),
             minimizeHotkey: minValue(),
+            bossHotkey: bossValue(),
+            bossTarget: $('boss-target').value.trim(),
             saveDir: $('dir').value,
             showStartupToast: $('toast').checked,
             autostart: $('autostart').checked,
@@ -454,7 +512,41 @@
         }
       });
 
+      // ── 老板键目标应用 ─────────────────────────────────────
+      async function loadApps() {
+        const select = $('boss-app');
+        try {
+          const apps = await invoke('list_running_apps');
+          const current = select.value;
+          select.innerHTML = '';
+          const placeholder = document.createElement('option');
+          placeholder.value = '';
+          placeholder.textContent = '— 选择运行中的应用 —';
+          select.appendChild(placeholder);
+          for (const app of apps) {
+            const option = document.createElement('option');
+            option.value = app.exe;
+            const suffix = app.windows > 1 ? `（${app.windows} 个窗口）` : '';
+            option.textContent = `${app.exe} — ${app.title}${suffix}`;
+            select.appendChild(option);
+          }
+          if (current) select.value = current;
+        } catch (err) {
+          setStatus('读取运行中应用失败：' + err, 'bad');
+        }
+      }
+
+      $('boss-app').addEventListener('change', function () {
+        if (this.value) {
+          $('boss-target').value = this.value;
+          setStatus('已选择目标应用，别忘了点「保存并应用」', '');
+        }
+      });
+
+      $('boss-refresh').addEventListener('click', loadApps);
+
       (async function boot() {
+        await loadApps();
         try {
           apply(await invoke('ui_info'));
         } catch (err) {

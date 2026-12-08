@@ -25,6 +25,11 @@ pub struct Config {
     /// 读失败也不提示（原因只写日志）。
     /// **只影响快捷键**，托盘左键和托盘菜单照旧弹窗。
     pub popup_on_hotkey: bool,
+    /// 老板键：隐藏指定应用窗口的全局快捷键。**空 = 不启用**。
+    pub boss_hotkey: Option<String>,
+    /// 老板键的目标应用（exe 名，例如 `WeChat.exe`，大小写不敏感）。
+    /// **空 = 未配置目标，老板键不生效**。
+    pub boss_target: Option<String>,
 }
 
 impl Default for Config {
@@ -38,6 +43,12 @@ impl Default for Config {
             show_startup_toast: true,
             // 默认保持原有行为：按快捷键就弹窗
             popup_on_hotkey: true,
+            // 注意：Ctrl+Shift+C 是 Windows Terminal / VS Code 的终端复制、
+            // 以及 Chrome DevTools 的「检查元素」。本程序注册的是**全局**热键，
+            // 会把这些场景的按键抢走 —— 用户可以到设置里改成别的。
+            boss_hotkey: Some("Ctrl+Shift+C".to_string()),
+            // 第一次使用前必须在设置页选择目标应用；未配置时老板键不注册。
+            boss_target: None,
         }
     }
 }
@@ -49,6 +60,22 @@ impl Config {
             .as_deref()
             .map(str::trim)
             .filter(|spec| !spec.is_empty())
+    }
+
+    /// 去掉空白后的老板键；为空表示不启用老板键。
+    pub fn boss_spec(&self) -> Option<&str> {
+        self.boss_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|spec| !spec.is_empty())
+    }
+
+    /// 去掉空白后的目标应用 exe 名；为空表示未配置目标。
+    pub fn boss_target_spec(&self) -> Option<&str> {
+        self.boss_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
     }
 }
 

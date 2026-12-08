@@ -15,6 +15,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod boss;
 mod config;
 mod minimize;
 mod selection;
@@ -47,6 +48,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 const WIN_LABEL: &str = "main";
 /// 设置窗口的标签。按需创建，关掉即销毁。
 const SETTINGS_LABEL: &str = "settings";
+/// 托盘图标的 id。
+const TRAY_ID: &str = "text-snap-tray";
 /// 唯一的推送事件：payload 是 `{ event: "ready" | "failed", payload: {...} }`。
 /// 用单一事件而不是两个，是为了让前端在加载完成后能一次性取回"最后一次结果"，
 /// 避免弹窗刚建好、页面还没加载完就被按键命中导致内容丢失。
@@ -64,6 +67,12 @@ struct AppState {
     shown_at: AtomicU64,
     /// 最后一次读取结果，供前端补拉
     last: Mutex<Option<serde_json::Value>>,
+}
+
+/// 托盘菜单里需要动态改状态的项：目标应用变化时更新文案，
+/// 热键/目标未配置完整时置灰。
+struct TrayHandles {
+    boss_item: MenuItem<tauri::Wry>,
 }
 
 // ───────────────────────────── 入口 ─────────────────────────────
@@ -101,7 +110,8 @@ fn main() {
             apply_settings,
             pick_folder,
             open_dir,
-            hide_toast
+            hide_toast,
+            list_running_apps
         ])
         .setup(setup)
         .on_window_event(on_window_event)
@@ -115,18 +125,22 @@ fn main() {
         }
     };
 
-    app.run(|_app, event| {
+    app.run(|app, event| match event {
         // 托盘常驻应用：弹窗关掉不等于退出程序。
         //
         // 但这里有个坑：ExitRequested 的 `code` 字段区分了两种来源 ——
         //   `None`     = 用户交互（最后一个窗口被关掉）
         //   `Some(_)`  = 程序主动调用 AppHandle::exit()，也就是托盘菜单的「退出」
         // 所以只能拦 None，无条件拦会把「退出」一起拦掉，表现就是点了退出毫无反应。
-        if let RunEvent::ExitRequested { code, api, .. } = event {
+        RunEvent::ExitRequested { code, api, .. } => {
             if code.is_none() {
                 api.prevent_exit();
             }
         }
+        // 真正退出前把老板键藏起来的其他应用窗口放回去。
+        // 这条路径在主线程上，只做 Win32 + 文件 IO，不碰 Tauri API。
+        RunEvent::Exit => boss::restore_on_exit(app),
+        _ => {}
     });
 }
 
@@ -135,11 +149,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load();
 
     log_line(&format!(
-        "── 启动 ──  配置 {}  快捷键 {}  按键弹窗 {}",
+        "── 启动 ──  配置 {}  快捷键 {}  老板键 {}  目标 {}  按键弹窗 {}",
         config::path().display(),
         cfg.hotkey,
+        cfg.boss_spec().unwrap_or("未启用"),
+        cfg.boss_target_spec().unwrap_or("未配置"),
         if cfg.popup_on_hotkey { "开" } else { "关（静默模式）" }
     ));
+
+    // ⓪ 先处理上次崩溃/强杀遗留的隐藏窗口，再创建任何窗口。
+    boss::recover_from_previous_run();
 
     // ① UIA 读取线程：先建好，托盘和快捷键都要往它投递
     let (reader_tx, reader_rx) = mpsc::channel::<Trigger>();
@@ -151,6 +170,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         shown_at: AtomicU64::new(0),
         last: Mutex::new(None),
     });
+
+    // 老板键的 worker 线程。必须 manage 之后才能接收热键投递。
+    app.manage(boss::BossState::spawn(handle.clone()));
 
     // ② 弹窗：提前建好并隐藏。不在按键时才创建，因为 WebView2 冷启动要几百毫秒，
     //    而「按一下立刻出现」是这个工具的核心体验。
@@ -170,11 +192,23 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     build_tray(&handle)?;
 
     // ④ 全局快捷键
+    let boss_desc = if boss_configured(&cfg) {
+        format!(
+            "{}（目标 {}）",
+            cfg.boss_spec().unwrap_or("?"),
+            cfg.boss_target_spec().unwrap_or("?")
+        )
+    } else if cfg.boss_spec().is_some() {
+        "未注册（目标应用未配置）".to_string()
+    } else {
+        "未启用".to_string()
+    };
     match register_shortcuts(&handle, &cfg) {
         Ok(()) => log_line(&format!(
-            "全局快捷键已注册：读取 [{}]，最小化/还原 [{}]",
+            "全局快捷键已注册：读取 [{}]，最小化/还原 [{}]，老板键 [{}]",
             cfg.hotkey,
-            cfg.minimize_spec().unwrap_or("未设置")
+            cfg.minimize_spec().unwrap_or("未设置"),
+            boss_desc
         )),
         Err(err) => log_line(&format!("快捷键注册失败：{err}")),
     }
@@ -292,6 +326,22 @@ fn register_shortcuts(app: &AppHandle, cfg: &config::Config) -> Result<(), Strin
         .map_err(|err| format!("「{spec}」注册失败，可能已被别的程序占用：{err}"))?;
     }
 
+    // 老板键：热键和目标应用都配置了才注册。放在最后，
+    // 即使它失败，读取/最小化两条键依然可用。
+    if cfg.boss_spec().is_some() && cfg.boss_target_spec().is_some() {
+        if let Some(spec) = cfg.boss_spec() {
+            let shortcut =
+                parse_shortcut(spec).map_err(|err| format!("老板键「{spec}」无效：{err}"))?;
+            gs.on_shortcut(shortcut, |app, _shortcut, event| {
+                // WM_HOTKEY 不会因按住而重复（实测），只处理 Pressed 即可。
+                if event.state() == ShortcutState::Pressed {
+                    boss::toggle(app);
+                }
+            })
+            .map_err(|err| format!("「{spec}」注册失败，可能已被别的程序占用：{err}"))?;
+        }
+    }
+
     Ok(())
 }
 
@@ -400,9 +450,18 @@ fn parse_code(name: &str) -> anyhow::Result<Code> {
 // ─────────────────────────── 托盘 ───────────────────────────
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let cfg = current_config(app);
+    let boss_enabled = boss_configured(&cfg);
     let pick = MenuItem::with_id(app, "pick", "读取当前选中文本", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "设置…", true, None::<&str>)?;
     let open_dir = MenuItem::with_id(app, "open_dir", "打开保存目录", true, None::<&str>)?;
+    let boss = MenuItem::with_id(
+        app,
+        "boss",
+        boss_menu_text(&cfg),
+        boss_enabled,
+        None::<&str>,
+    )?;
     let clear = MenuItem::with_id(
         app,
         "clear_editors",
@@ -415,10 +474,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let menu = Menu::with_items(
         app,
-        &[&pick, &settings, &open_dir, &separator, &clear, &quit],
+        &[&pick, &settings, &open_dir, &boss, &separator, &clear, &quit],
     )?;
 
-    let mut builder = TrayIconBuilder::with_id("text-snap-tray")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         // 左键单击直接读取，右键才出菜单 —— 托盘工具的常规手感
         .show_menu_on_left_click(false)
@@ -431,6 +490,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     builder.build(app)?;
+    app.manage(TrayHandles { boss_item: boss });
     Ok(())
 }
 
@@ -465,6 +525,16 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             }
         }
 
+        "boss" => {
+            // 未配置热键或目标应用时菜单项是置灰的。这里再拦一次。
+            let cfg = current_config(app);
+            if boss_configured(&cfg) {
+                boss::toggle(app);
+            } else {
+                log_line("老板键未配置完整（需要热键 + 目标应用），忽略托盘菜单");
+            }
+        }
+
         // 切换式：有窗口开着就收起来，全收起来了就还原
         "clear_editors" => toggle_editors(),
 
@@ -473,10 +543,23 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
     }
 }
 
-fn current_config(app: &AppHandle) -> config::Config {
+pub(crate) fn current_config(app: &AppHandle) -> config::Config {
     app.try_state::<AppState>()
         .map(|state| state.config.lock().unwrap().clone())
         .unwrap_or_default()
+}
+
+/// 老板键是否配置完整：热键和目标应用缺一不可。
+fn boss_configured(cfg: &config::Config) -> bool {
+    cfg.boss_spec().is_some() && cfg.boss_target_spec().is_some()
+}
+
+/// 托盘菜单文案跟着目标应用走。
+fn boss_menu_text(cfg: &config::Config) -> String {
+    match cfg.boss_target_spec() {
+        Some(target) if cfg.boss_spec().is_some() => format!("隐藏/恢复 {target}"),
+        _ => "隐藏/恢复目标应用（未配置）".to_string(),
+    }
 }
 
 fn spawn_explorer(path: &std::path::Path) -> std::io::Result<()> {
@@ -493,8 +576,8 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
 
     WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("settings.html".into()))
         .title("text-snap 设置")
-        // 高度从初版的 400 一路加到 500：多了「开机自启」和「按键弹窗」两组，不留白就得滚
-        .inner_size(540.0, 500.0)
+        // 高度从初版的 400 一路加到 700：多了「开机自启」「按键弹窗」「老板键」三组
+        .inner_size(540.0, 700.0)
         .min_inner_size(480.0, 400.0)
         .resizable(true)
         .center()
@@ -751,6 +834,10 @@ struct UiInfo {
     hotkey: String,
     /// 最小化/还原编辑器的快捷键。空串 = 未设置（不注册）
     minimize_hotkey: String,
+    /// 老板键。空串 = 未启用
+    boss_hotkey: String,
+    /// 老板键目标应用 exe 名。空串 = 未配置
+    boss_target: String,
     /// 启动时是否发系统通知
     show_startup_toast: bool,
     /// 按快捷键后是否弹窗。false = 静默模式（只复制到剪贴板，成败都不提示）
@@ -779,6 +866,8 @@ impl UiInfo {
         Self {
             hotkey: cfg.hotkey.clone(),
             minimize_hotkey: cfg.minimize_spec().unwrap_or_default().to_string(),
+            boss_hotkey: cfg.boss_spec().unwrap_or_default().to_string(),
+            boss_target: cfg.boss_target_spec().unwrap_or_default().to_string(),
             show_startup_toast: cfg.show_startup_toast,
             popup_on_hotkey: cfg.popup_on_hotkey,
             autostart: autostart::RunEntry::app().is_enabled(),
@@ -795,6 +884,12 @@ fn ui_info(app: AppHandle, state: tauri::State<'_, AppState>) -> UiInfo {
     let cfg = current_config(&app);
     let _ = state; // 状态已经在 current_config 里取了，这里只是为了保持签名一致
     UiInfo::build(&app, &cfg)
+}
+
+/// 设置页应用下拉框的数据源：当前有可见窗口的 exe 列表。
+#[tauri::command]
+fn list_running_apps() -> Vec<boss::RunningApp> {
+    boss::list_running_apps()
 }
 
 #[tauri::command]
@@ -819,6 +914,10 @@ fn apply_settings(
     state: tauri::State<'_, AppState>,
     hotkey: String,
     minimize_hotkey: String,
+    // 老板键。空 = 关闭该功能
+    boss_hotkey: String,
+    // 目标应用 exe 名。空 = 未配置目标
+    boss_target: String,
     save_dir: String,
     show_startup_toast: bool,
     autostart: bool,
@@ -835,6 +934,13 @@ fn apply_settings(
     } else {
         Some(minimize.to_string())
     };
+    let boss = boss_hotkey.trim();
+    cfg.boss_hotkey = if boss.is_empty() {
+        None
+    } else {
+        Some(boss.to_string())
+    };
+    cfg.boss_target = boss::normalize_target(&boss_target)?;
     cfg.show_startup_toast = show_startup_toast;
     cfg.popup_on_hotkey = popup_on_hotkey;
     let dir = save_dir.trim();
@@ -844,13 +950,23 @@ fn apply_settings(
         Some(dir.to_string())
     };
 
-    // 校验：两条快捷键不能是同一个 —— 不拦的话，第二条注册会失败，
+    // 校验：所有快捷键两两不能相同 —— 不拦的话，后注册会失败，
     // 而报错只说"已被别的程序占用"，用户根本想不到是和自己冲突。
-    if let Some(min_spec) = cfg.minimize_spec() {
-        if min_spec.eq_ignore_ascii_case(&cfg.hotkey) {
-            return Err(
-                "「读取选中文本」和「最小化/还原编辑器」不能使用同一个快捷键".to_string(),
-            );
+    let mut specs: Vec<(&str, &str)> = vec![("读取选中文本", cfg.hotkey.as_str())];
+    if let Some(spec) = cfg.minimize_spec() {
+        specs.push(("最小化/还原编辑器", spec));
+    }
+    if let Some(spec) = cfg.boss_spec() {
+        specs.push(("老板键", spec));
+    }
+    for i in 0..specs.len() {
+        for j in (i + 1)..specs.len() {
+            if specs[i].1.eq_ignore_ascii_case(specs[j].1) {
+                return Err(format!(
+                    "「{}」和「{}」不能使用同一个快捷键",
+                    specs[i].0, specs[j].0
+                ));
+            }
         }
     }
 
@@ -906,10 +1022,31 @@ fn apply_settings(
     if let Ok(mut guard) = state.config.lock() {
         *guard = cfg.clone();
     }
+
+    // 托盘菜单项跟着老板键的目标/启用状态走。
+    if let Some(handles) = app.try_state::<TrayHandles>() {
+        let _ = handles.boss_item.set_text(boss_menu_text(&cfg));
+        let _ = handles.boss_item.set_enabled(boss_configured(&cfg));
+    }
+
+    // 激活期间改了目标、清空了热键或清空了目标：先把旧目标恢复，
+    // 再保持未激活状态。不要自动去藏新目标（改配置不等于按下老板键）。
+    let target_changed = match (previous.boss_target_spec(), cfg.boss_target_spec()) {
+        (Some(before), Some(after)) => !before.eq_ignore_ascii_case(after),
+        (None, None) => false,
+        _ => true,
+    };
+    if boss::is_active(&app) && (target_changed || !boss_configured(&cfg)) {
+        log_line("老板键：目标或配置已变化，先恢复旧目标");
+        boss::request_restore(&app);
+    }
+
     log_line(&format!(
-        "设置已更新：读取 [{}]，最小化/还原 [{}]，保存目录 [{}]，启动提示 [{}]，按键弹窗 [{}]，开机自启 [{}]",
+        "设置已更新：读取 [{}]，最小化/还原 [{}]，老板键 [{}]，目标应用 [{}]，保存目录 [{}]，启动提示 [{}]，按键弹窗 [{}]，开机自启 [{}]",
         cfg.hotkey,
         cfg.minimize_spec().unwrap_or("<未设置>"),
+        cfg.boss_spec().unwrap_or("<未启用>"),
+        cfg.boss_target_spec().unwrap_or("<未配置>"),
         cfg.save_dir.as_deref().unwrap_or("<默认>"),
         if cfg.show_startup_toast { "开" } else { "关" },
         if cfg.popup_on_hotkey { "开" } else { "关（静默模式）" },
